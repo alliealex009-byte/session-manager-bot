@@ -38,6 +38,8 @@ class BotStorage:
         # In-memory cache (also used as fallback when MongoDB is not configured)
         self.packs: Dict[int, Dict[int, SessionPack]] = {}
         self.counters: Dict[int, int] = {}
+        self._users: set = set()
+        self._settings: dict = {}
 
         if self.mongo_uri and MongoClient:
             try:
@@ -86,6 +88,7 @@ class BotStorage:
                     "is_bot": a.is_bot,
                     "phone": a.phone,
                     "username": a.username,
+                    "full_name": a.full_name,
                 }
                 for a in pack.accounts
             ],
@@ -107,6 +110,7 @@ class BotStorage:
                     is_bot=bool(item.get("is_bot", False)),
                     phone=str(item.get("phone", "")),
                     username=str(item.get("username", "")),
+                    full_name=str(item.get("full_name", "")),
                 )
             )
         return SessionPack(
@@ -117,6 +121,7 @@ class BotStorage:
 
     # ---- User Tracking ----
     def touch_user(self, uid: int, username: str = "", first_name: str = "") -> None:
+        self._users.add(uid)
         if not self.enabled:
             return
         now = int(time.time())
@@ -203,3 +208,37 @@ class BotStorage:
             self.db["packs"].delete_one({"owner_uid": uid, "pack_id": pid})
         except Exception as e:
             print(f"[MongoDB] delete_pack error: {e}")
+
+    def get_all_user_ids(self) -> List[int]:
+        if self.enabled:
+            try:
+                return [int(d["user_id"]) for d in self.db["users"].find({}, {"user_id": 1})]
+            except Exception as e:
+                print(f"[MongoDB] get_all_user_ids error: {e}")
+        return list(self._users | set(self.packs.keys()))
+
+    def get_setting(self, key: str, default=None):
+        if key in self._settings:
+            return self._settings[key]
+        if self.enabled:
+            try:
+                doc = self.db["settings"].find_one({"_id": key})
+                if doc and "value" in doc:
+                    self._settings[key] = doc["value"]
+                    return doc["value"]
+            except Exception as e:
+                print(f"[MongoDB] get_setting error: {e}")
+        return default
+
+    def set_setting(self, key: str, value) -> None:
+        self._settings[key] = value
+        if not self.enabled:
+            return
+        try:
+            self.db["settings"].update_one(
+                {"_id": key},
+                {"$set": {"value": value, "updated_at": int(time.time())}},
+                upsert=True,
+            )
+        except Exception as e:
+            print(f"[MongoDB] set_setting error: {e}")

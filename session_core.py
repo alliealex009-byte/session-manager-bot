@@ -56,6 +56,11 @@ class AccountSession:
     is_bot: bool = False
     phone: str = ""
     username: str = ""
+    full_name: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.full_name or (f"@{self.username}" if self.username else "") or self.phone or self.label
 
     def to_telethon_string(self) -> str:
         ip_str = DC_INFO.get(self.dc_id, DC_INFO[2])[0]
@@ -303,25 +308,75 @@ def parse_json_descriptor(file_path: str, fernet_key: str = "") -> Optional[Acco
 
 
 def load_zip_sessions(zip_path: str, fernet_key: str = "") -> List[AccountSession]:
-    """Extract all valid .session and .json session files from a .zip archive."""
+    """Extract all unique valid .session and .json session files from a .zip archive."""
     found: List[AccountSession] = []
+    seen_keys = set()
     with tempfile.TemporaryDirectory() as tmpdir:
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.namelist():
                 low = member.lower()
                 if member.startswith("__MACOSX") or member.endswith("/"):
                     continue
+                acc = None
                 if low.endswith(".session"):
                     out = zf.extract(member, tmpdir)
                     acc = parse_sqlite_session(out)
-                    if acc:
-                        found.append(acc)
                 elif low.endswith(".json"):
                     out = zf.extract(member, tmpdir)
                     acc = parse_json_descriptor(out, fernet_key=fernet_key)
-                    if acc:
-                        found.append(acc)
+                if acc and acc.auth_key not in seen_keys:
+                    seen_keys.add(acc.auth_key)
+                    found.append(acc)
     return found
+
+
+def parse_proxy_string(raw: str) -> Optional[dict]:
+    """
+    Parse proxy string into a normalized dict:
+    {scheme, host, port, username, password}.
+    Supports:
+      - socks5://user:pass@host:port
+      - http://host:port
+      - host:port:user:pass
+      - host:port
+    """
+    s = raw.strip()
+    if not s:
+        return None
+    scheme = "socks5"
+    if "://" in s:
+        scheme, s = s.split("://", 1)
+        scheme = scheme.lower().strip()
+        if scheme not in ("socks5", "socks4", "http"):
+            return None
+    username = None
+    password = None
+    if "@" in s:
+        creds, hostport = s.rsplit("@", 1)
+        if ":" in creds:
+            username, password = creds.split(":", 1)
+        else:
+            username = creds
+        if ":" not in hostport:
+            return None
+        host, port_str = hostport.rsplit(":", 1)
+    else:
+        parts = s.split(":")
+        if len(parts) == 2:
+            host, port_str = parts
+        elif len(parts) == 4:
+            host, port_str, username, password = parts
+        else:
+            return None
+    if not port_str.isdigit():
+        return None
+    return {
+        "scheme": scheme,
+        "host": host.strip(),
+        "port": int(port_str),
+        "username": username,
+        "password": password,
+    }
 
 
 def load_sessions_from_mongo(
