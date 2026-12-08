@@ -25,7 +25,7 @@ except ImportError:
     pass
 
 import qrcode
-from telethon import TelegramClient, events
+from telethon import Button, TelegramClient, events
 from telethon.errors import (
     AuthKeyDuplicatedError,
     AuthKeyUnregisteredError,
@@ -111,22 +111,28 @@ def _make_style(color: Optional[str]):
     return None
 
 
-def cb_btn(text: str, data: bytes, color: Optional[str] = None):
+def _apply_style(btn, color: Optional[str]):
     style = _make_style(color)
     if style is not None:
-        return types.KeyboardButtonCallback(text=text, data=data, style=style)
-    return types.KeyboardButtonCallback(text=text, data=data)
+        try:
+            target = getattr(btn, "button", btn)
+            if hasattr(target, "style"):
+                target.style = style
+        except Exception:
+            pass
+    return btn
+
+
+def cb_btn(text: str, data: bytes, color: Optional[str] = None):
+    return _apply_style(Button.inline(text, data), color)
 
 
 def url_btn(text: str, url: str, color: Optional[str] = None):
-    style = _make_style(color)
-    if style is not None:
-        return types.KeyboardButtonUrl(text=text, url=url, style=style)
-    return types.KeyboardButtonUrl(text=text, url=url)
+    return _apply_style(Button.url(text, url), color)
 
 
 def markup(rows: list):
-    return types.ReplyInlineMarkup([types.KeyboardButtonRow(row) for row in rows if row])
+    return [row for row in rows if row]
 
 
 def get_uptime() -> str:
