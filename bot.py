@@ -1,6 +1,6 @@
 """
 Session Manager Bot — Multi-Session Pack Control (Telethon, Pyrogram & Kurigram)
---------------------------------------------------------------------------------
+Supports Fernet-encrypted sessions (gAAAAAB...) and optional MongoDB import.
 Run: python3 bot.py
 """
 
@@ -37,7 +37,6 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl import functions
 
-# Kurigram provides the maintained `pyrogram` package natively
 try:
     from pyrogram import Client as KurigramClient
     from pyrogram.errors import SessionPasswordNeeded as Pyro2FANeeded
@@ -49,7 +48,9 @@ from session_core import (
     DC_INFO,
     AccountSession,
     SessionPack,
+    decrypt_fernet_if_needed,
     estimate_account_age,
+    load_sessions_from_mongo,
     load_zip_sessions,
     parse_json_descriptor,
     parse_session_string,
@@ -57,21 +58,29 @@ from session_core import (
 )
 
 # ============================================================================
-# CONFIGURATION
+# CONFIGURATION (.env)
 # ============================================================================
 API_ID = int(os.getenv("API_ID", "123456"))
 API_HASH = os.getenv("API_HASH", "your_api_hash")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "your_bot_token")
-ENGINE_VERSION = "v2.0-Stable"
+
+# Optional: Fernet key for decrypting gAAAAAB... sessions from telegram_tagall_bot
+FERNET_KEY = os.getenv("FERNET_KEY", "").strip()
+
+# Optional: Owner-only MongoDB import (e.g. telegram_tagall_bot)
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
+MONGO_DB = os.getenv("MONGO_DB", "telegram_tagall_bot").strip()
+MONGO_COLLECTION = os.getenv("MONGO_COLLECTION", "").strip()
+
+ENGINE_VERSION = "v2.1-Stable"
 START_TIME = time.time()
 
 # ============================================================================
 # IN-MEMORY STATE (Per User ID)
 # ============================================================================
-# user_packs[uid] = {pack_id: SessionPack}
 user_packs: Dict[int, Dict[int, SessionPack]] = {}
 pack_counter: Dict[int, int] = {}
-# user_states[uid] = {"action": "...", ...}
 user_states: Dict[int, dict] = {}
 
 
@@ -103,7 +112,7 @@ async def run_on_account(acc: AccountSession, callback):
         API_ID,
         API_HASH,
         device_model="Session Manager",
-        system_version="2.0",
+        system_version="2.1",
     )
     try:
         await client.connect()
@@ -126,8 +135,8 @@ async def run_on_account(acc: AccountSession, callback):
 # ============================================================================
 # KEYBOARDS
 # ============================================================================
-def home_buttons():
-    return [
+def home_buttons(uid: int = 0):
+    rows = [
         [
             Button.inline("+ Create Session (Telethon)", b"new_telethon"),
             Button.inline("+ Create Session (Pyro/Kuri)", b"new_kurigram"),
@@ -140,6 +149,9 @@ def home_buttons():
             Button.inline("My Packs", b"my_packs"),
         ],
     ]
+    if OWNER_ID and uid == OWNER_ID and MONGO_URI:
+        rows[-1].append(Button.inline("Load from DB", b"load_mongo"))
+    return rows
 
 
 def pack_buttons(pid: int):
@@ -193,6 +205,7 @@ def back_to_pack(pid: int):
 
 def home_text() -> str:
     kuri_status = "Kurigram + Telethon Active" if HAS_KURIGRAM else "Telethon Core Active"
+    fernet_status = "Enabled" if FERNET_KEY else "Not Set"
     return (
         "**Session Manager — Session Control**\n\n"
         "**Quick Start / Upload Session**\n"
@@ -201,11 +214,12 @@ def home_text() -> str:
         "- Raw `.session` file (Telethon / Pyrogram / Kurigram)\n"
         "- `.json` descriptor file with session key data\n\n"
         "**Direct Authentication**\n"
-        "- Paste a **Telethon**, **Pyrogram**, or **Kurigram** session string\n"
+        "- Paste a **Telethon**, **Pyrogram**, **Kurigram**, or **Fernet (`gAAAAAB...`)** session string\n"
         "- Or paste a Hex Auth Key (`dc_id:hex_key`)\n\n"
         "**System Performance**\n"
         f"- Uptime: `{get_uptime()}`\n"
         f"- Runtime: `{kuri_status}`\n"
+        f"- Fernet Decrypt: `{fernet_status}`\n"
         f"- Engine: `{ENGINE_VERSION}`"
     )
 
@@ -230,14 +244,14 @@ bot = TelegramClient("session_manager_bot", API_ID, API_HASH)
 async def cmd_start(event):
     await _cleanup_login_client(event.sender_id)
     user_states.pop(event.sender_id, None)
-    await event.reply(home_text(), buttons=home_buttons())
+    await event.reply(home_text(), buttons=home_buttons(event.sender_id))
 
 
 @bot.on(events.NewMessage(pattern=r"^/cancel$", func=lambda e: e.is_private))
 async def cmd_cancel(event):
     await _cleanup_login_client(event.sender_id)
     user_states.pop(event.sender_id, None)
-    await event.reply("Cancelled.", buttons=home_buttons())
+    await event.reply("Cancelled.", buttons=home_buttons(event.sender_id))
 
 
 async def _cleanup_login_client(uid: int):
@@ -249,16 +263,30 @@ async def _cleanup_login_client(uid: int):
             pass
 
 
+def _parse_bulk_lines(raw: str):
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    parsed_list = []
+    fernet_err = None
+    for idx, ln in enumerate(lines, 1):
+        if ln.startswith("gAAAAAB"):
+            _, err = decrypt_fernet_if_needed(ln, FERNET_KEY)
+            if err:
+                fernet_err = err
+                continue
+        acc = parse_session_string(ln, label=f"acc_{idx}", fernet_key=FERNET_KEY)
+        if acc:
+            parsed_list.append(acc)
+    return parsed_list, fernet_err
+
+
 @bot.on(events.NewMessage(func=lambda e: e.is_private and not (e.text or "").startswith("/")))
 async def handle_dm(event):
     uid = event.sender_id
 
-    # 1. Interactive state input (creating session, 2FA, profile updates, etc.)
     if uid in user_states:
         await handle_state(event, user_states[uid])
         return
 
-    # 2. Uploaded file (.session, .json, .zip)
     if event.document:
         fname = (event.file.name or "").lower()
         if fname.endswith((".session", ".json", ".zip")):
@@ -271,12 +299,12 @@ async def handle_dm(event):
                     if acc:
                         accounts.append(acc)
                 elif fname.endswith(".json"):
-                    acc = parse_json_descriptor(path)
+                    acc = parse_json_descriptor(path, fernet_key=FERNET_KEY)
                     if acc:
                         accounts.append(acc)
                 elif fname.endswith(".zip"):
                     try:
-                        accounts = load_zip_sessions(path)
+                        accounts = load_zip_sessions(path, fernet_key=FERNET_KEY)
                     except zipfile.BadZipFile:
                         await msg.edit("Invalid `.zip` archive.")
                         return
@@ -289,14 +317,8 @@ async def handle_dm(event):
             await msg.edit(pack_text(pack), buttons=pack_buttons(pack.pack_id))
             return
 
-    # 3. Pasted session string(s) (supports one or multiple lines!)
     raw = (event.raw_text or "").strip()
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    parsed_list = []
-    for idx, ln in enumerate(lines, 1):
-        acc = parse_session_string(ln, label=f"acc_{idx}")
-        if acc:
-            parsed_list.append(acc)
+    parsed_list, fernet_err = _parse_bulk_lines(raw)
 
     if parsed_list:
         try:
@@ -307,8 +329,12 @@ async def handle_dm(event):
         await bot.send_message(event.chat_id, pack_text(pack), buttons=pack_buttons(pack.pack_id))
         return
 
+    if fernet_err:
+        await event.reply(fernet_err)
+        return
+
     await event.reply(
-        "Send a valid **Telethon**, **Pyrogram**, or **Kurigram** session string, `.session`, `.json`, or `.zip` file.\n"
+        "Send a valid **Telethon**, **Pyrogram**, **Kurigram**, or **Fernet (`gAAAAAB...`)** session string, `.session`, `.json`, or `.zip` file.\n"
         "Or tap `/start` for the main menu."
     )
 
@@ -321,13 +347,11 @@ async def handle_state(event, st: dict):
     action = st.get("action")
     text = (event.raw_text or "").strip()
 
-    # --- Direct String / Hex Input ---
     if action == "await_string":
         user_states.pop(uid, None)
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        accounts = [a for idx, ln in enumerate(lines, 1) if (a := parse_session_string(ln, f"acc_{idx}"))]
+        accounts, fernet_err = _parse_bulk_lines(text)
         if not accounts:
-            await event.reply("Invalid session string or hex key.", buttons=home_buttons())
+            await event.reply(fernet_err or "Invalid session string or hex key.", buttons=home_buttons(uid))
             return
         try:
             await event.delete()
@@ -337,7 +361,6 @@ async def handle_state(event, st: dict):
         await bot.send_message(event.chat_id, pack_text(pack), buttons=pack_buttons(pack.pack_id))
         return
 
-    # --- Create Session (Telethon) ---
     if action == "create_telethon_phone":
         client = TelegramClient(StringSession(), API_ID, API_HASH)
         await client.connect()
@@ -348,7 +371,7 @@ async def handle_state(event, st: dict):
         except Exception as e:
             await client.disconnect()
             user_states.pop(uid, None)
-            await event.reply(f"Failed to send code: `{e}`", buttons=home_buttons())
+            await event.reply(f"Failed to send code: `{e}`", buttons=home_buttons(uid))
         return
 
     if action == "create_telethon_code":
@@ -370,7 +393,7 @@ async def handle_state(event, st: dict):
         except Exception as e:
             await client.disconnect()
             user_states.pop(uid, None)
-            await event.reply(f"Login failed: `{e}`", buttons=home_buttons())
+            await event.reply(f"Login failed: `{e}`", buttons=home_buttons(uid))
         return
 
     if action == "create_telethon_2fa":
@@ -391,7 +414,6 @@ async def handle_state(event, st: dict):
             await bot.send_message(event.chat_id, f"2FA error: `{e}`. Try again or `/cancel`.")
         return
 
-    # --- Create Session (Kurigram / Pyrogram native) ---
     if action == "create_kurigram_phone":
         if not HAS_KURIGRAM:
             st["action"] = "create_telethon_phone"
@@ -406,7 +428,7 @@ async def handle_state(event, st: dict):
         except Exception as e:
             await kclient.disconnect()
             user_states.pop(uid, None)
-            await event.reply(f"Failed to send code: `{e}`", buttons=home_buttons())
+            await event.reply(f"Failed to send code: `{e}`", buttons=home_buttons(uid))
         return
 
     if action == "create_kurigram_code":
@@ -445,12 +467,11 @@ async def handle_state(event, st: dict):
             await bot.send_message(event.chat_id, f"2FA error: `{e}`. Try again or `/cancel`.")
         return
 
-    # --- Pack-Scoped Operations ---
     pid = st.get("pid")
     pack = get_pack(uid, pid)
     if not pack:
         user_states.pop(uid, None)
-        await event.reply("Pack not found.", buttons=home_buttons())
+        await event.reply("Pack not found.", buttons=home_buttons(uid))
         return
 
     if action.startswith("2fa_"):
@@ -579,12 +600,34 @@ async def handle_cb(event):
 
     if data == "home":
         user_states.pop(uid, None)
-        await event.edit(home_text(), buttons=home_buttons())
+        await event.edit(home_text(), buttons=home_buttons(uid))
+        return
+
+    if data == "load_mongo":
+        if not OWNER_ID or uid != OWNER_ID:
+            await event.answer("Owner only.", alert=True)
+            return
+        await event.edit(f"Loading sessions from MongoDB (`{MONGO_DB}`)...")
+        accounts, err = await asyncio.to_thread(
+            load_sessions_from_mongo, MONGO_URI, MONGO_DB, MONGO_COLLECTION, FERNET_KEY
+        )
+        if err:
+            await event.edit(err, buttons=home_buttons(uid))
+            return
+        if not accounts:
+            await event.edit(
+                f"No valid/decryptable sessions found in `{MONGO_DB}`.\n"
+                "Verify `MONGO_DB`, `MONGO_COLLECTION`, and `FERNET_KEY` in `.env`.",
+                buttons=home_buttons(uid),
+            )
+            return
+        pack = create_pack(uid, f"DB: {MONGO_DB}", accounts)
+        await event.edit(pack_text(pack), buttons=pack_buttons(pack.pack_id))
         return
 
     if data == "input_string":
         user_states[uid] = {"action": "await_string"}
-        await event.edit("Paste your **Telethon**, **Pyrogram**, **Kurigram** session string(s) or `dc:hex` key(s) below (one per line), or `/cancel`:")
+        await event.edit("Paste your **Telethon**, **Pyrogram**, **Kurigram**, or **Fernet (`gAAAAAB...`)** session string(s) or `dc:hex` key(s) below (one per line), or `/cancel`:")
         return
 
     if data == "new_telethon":
@@ -622,19 +665,19 @@ async def handle_cb(event):
             await bot.send_message(event.chat_id, pack_text(pack), buttons=pack_buttons(pack.pack_id))
         except asyncio.TimeoutError:
             await client.disconnect()
-            await bot.send_message(event.chat_id, "QR login timed out. Try again.", buttons=home_buttons())
+            await bot.send_message(event.chat_id, "QR login timed out. Try again.", buttons=home_buttons(uid))
         except SessionPasswordNeededError:
             user_states[uid] = {"action": "create_telethon_2fa", "client": client, "phone": "qr_login"}
             await bot.send_message(event.chat_id, "QR scanned! Your account has 2FA enabled — send your 2FA password:")
         except Exception as e:
             await client.disconnect()
-            await bot.send_message(event.chat_id, f"QR login failed: `{e}`", buttons=home_buttons())
+            await bot.send_message(event.chat_id, f"QR login failed: `{e}`", buttons=home_buttons(uid))
         return
 
     if data == "my_packs":
         packs = user_packs.get(uid, {})
         if not packs:
-            await event.edit("You have no loaded session packs yet. Upload a session or create one!", buttons=home_buttons())
+            await event.edit("You have no loaded session packs yet. Upload a session or create one!", buttons=home_buttons(uid))
             return
         btns = [
             [Button.inline(f"#{p.pack_id} — {p.name} ({len(p.accounts)})", f"p:{p.pack_id}:open".encode())]
@@ -644,7 +687,6 @@ async def handle_cb(event):
         await event.edit("**Your Loaded Session Packs:**", buttons=btns)
         return
 
-    # --- Pack Actions: p:<pid>:<action> ---
     if not data.startswith("p:"):
         return
     _, pid_str, act = data.split(":", 2)
@@ -660,7 +702,7 @@ async def handle_cb(event):
 
     elif act == "delete":
         user_packs.get(uid, {}).pop(pid, None)
-        await event.edit(f"Pack `#{pid}` deleted from memory.", buttons=home_buttons())
+        await event.edit(f"Pack `#{pid}` deleted from memory.", buttons=home_buttons(uid))
 
     elif act == "verify":
         await event.edit(f"Verifying {len(pack.accounts)} account(s)...")

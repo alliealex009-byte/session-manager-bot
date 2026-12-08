@@ -1,6 +1,6 @@
 """
-Core session parser, converter, SQLite/JSON/ZIP loader, and exporter
-for Telethon, Pyrogram, Kurigram, and Hex Auth Keys.
+Core session parser, Fernet decryptor, MongoDB loader, converter,
+SQLite/JSON/ZIP loader, and exporter for Telethon, Pyrogram, Kurigram, and Hex Auth Keys.
 """
 
 import base64
@@ -13,7 +13,18 @@ import tempfile
 import time
 import zipfile
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except ImportError:
+    Fernet = None
+    InvalidToken = Exception
+
+try:
+    from pymongo import MongoClient
+except ImportError:
+    MongoClient = None
 
 DC_INFO = {
     1: ("149.154.175.53", "DC1 - Miami, US"),
@@ -23,12 +34,23 @@ DC_INFO = {
     5: ("91.108.56.130", "DC5 - Singapore, SG"),
 }
 
+SESSION_FIELD_CANDIDATES = (
+    "session_string",
+    "string_session",
+    "session",
+    "kurigram_session",
+    "pyrogram_session",
+    "telethon_session",
+    "auth_session",
+    "encrypted_session",
+)
+
 
 @dataclass
 class AccountSession:
     dc_id: int
     auth_key: bytes
-    source_format: str  # TELETHON, PYROGRAM, KURIGRAM, HEX, JSON, etc.
+    source_format: str
     label: str = "account"
     user_id: int = 0
     is_bot: bool = False
@@ -126,11 +148,41 @@ def _b64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
-def parse_session_string(text: str, label: str = "session") -> Optional[AccountSession]:
-    """Auto-detect Telethon, Pyrogram (v1/v2), Kurigram, or DC:HEX session string."""
+def decrypt_fernet_if_needed(text: str, fernet_key: str = "") -> Tuple[str, Optional[str]]:
+    """
+    If `text` is a Fernet token (starts with 'gAAAAAB'), decrypt it using `fernet_key`.
+    Returns (resulting_text, error_message_or_None).
+    """
+    s = text.strip()
+    if not s.startswith("gAAAAAB"):
+        return s, None
+    if not Fernet:
+        return "", "Install `cryptography` to decrypt Fernet (`gAAAAAB...`) sessions."
+    if not fernet_key:
+        return "", "This is a Fernet-encrypted session (`gAAAAAB...`). Set `FERNET_KEY` in `.env` first."
+    try:
+        f = Fernet(fernet_key.strip().encode("utf-8"))
+        decrypted = f.decrypt(s.encode("utf-8")).decode("utf-8").strip()
+        return decrypted, None
+    except InvalidToken:
+        return "", "Fernet decryption failed: `FERNET_KEY` does not match this encrypted session."
+    except Exception as e:
+        return "", f"Fernet decryption error: `{e}`"
+
+
+def parse_session_string(
+    text: str, label: str = "session", fernet_key: str = ""
+) -> Optional[AccountSession]:
+    """Auto-detect Telethon, Pyrogram (v1/v2), Kurigram, Fernet-encrypted, or DC:HEX session string."""
     s = text.strip()
     if not s or " " in s or "\n" in s:
         return None
+
+    was_encrypted = s.startswith("gAAAAAB")
+    if was_encrypted:
+        s, err = decrypt_fernet_if_needed(s, fernet_key)
+        if err or not s:
+            return None
 
     # 1. Raw DC:HEX (e.g. "2:<512-hex-chars>")
     if ":" in s:
@@ -140,7 +192,8 @@ def parse_session_string(text: str, label: str = "session") -> Optional[AccountS
                 dc_id = int(parts[0])
                 auth_key = bytes.fromhex(parts[1])
                 if dc_id in DC_INFO and len(auth_key) == 256:
-                    return AccountSession(dc_id, auth_key, "HEX", label=label)
+                    fmt = "HEX (DECRYPTED)" if was_encrypted else "HEX"
+                    return AccountSession(dc_id, auth_key, fmt, label=label)
             except ValueError:
                 return None
 
@@ -151,11 +204,13 @@ def parse_session_string(text: str, label: str = "session") -> Optional[AccountS
             if len(raw) == 263:
                 dc_id, _ip, _port, auth_key = struct.unpack(">B4sH256s", raw)
                 if dc_id in DC_INFO:
-                    return AccountSession(dc_id, auth_key, "TELETHON", label=label)
+                    fmt = "TELETHON (DECRYPTED)" if was_encrypted else "TELETHON"
+                    return AccountSession(dc_id, auth_key, fmt, label=label)
             elif len(raw) == 275:
                 dc_id, _ip, _port, auth_key = struct.unpack(">B16sH256s", raw)
                 if dc_id in DC_INFO:
-                    return AccountSession(dc_id, auth_key, "TELETHON", label=label)
+                    fmt = "TELETHON (DECRYPTED)" if was_encrypted else "TELETHON"
+                    return AccountSession(dc_id, auth_key, fmt, label=label)
         except Exception:
             pass
 
@@ -168,20 +223,23 @@ def parse_session_string(text: str, label: str = "session") -> Optional[AccountS
                     ">BI?256sQ?", raw
                 )
                 if dc_id in DC_INFO:
+                    fmt = "PYROGRAM/KURIGRAM (DECRYPTED)" if was_encrypted else "PYROGRAM/KURIGRAM"
                     return AccountSession(
-                        dc_id, auth_key, "PYROGRAM/KURIGRAM", label=label, user_id=user_id, is_bot=is_bot
+                        dc_id, auth_key, fmt, label=label, user_id=user_id, is_bot=is_bot
                     )
             elif len(raw) == 267:
                 dc_id, _test, auth_key, user_id, is_bot = struct.unpack(">B?256sQ?", raw)
                 if dc_id in DC_INFO:
+                    fmt = "PYROGRAM (DECRYPTED)" if was_encrypted else "PYROGRAM"
                     return AccountSession(
-                        dc_id, auth_key, "PYROGRAM", label=label, user_id=user_id, is_bot=is_bot
+                        dc_id, auth_key, fmt, label=label, user_id=user_id, is_bot=is_bot
                     )
             elif len(raw) == 263:
                 dc_id, _test, auth_key, user_id, is_bot = struct.unpack(">B?256sI?", raw)
                 if dc_id in DC_INFO:
+                    fmt = "PYROGRAM (DECRYPTED)" if was_encrypted else "PYROGRAM"
                     return AccountSession(
-                        dc_id, auth_key, "PYROGRAM", label=label, user_id=user_id, is_bot=is_bot
+                        dc_id, auth_key, fmt, label=label, user_id=user_id, is_bot=is_bot
                     )
         except Exception:
             pass
@@ -212,7 +270,7 @@ def parse_sqlite_session(file_path: str) -> Optional[AccountSession]:
             conn.close()
 
 
-def parse_json_descriptor(file_path: str) -> Optional[AccountSession]:
+def parse_json_descriptor(file_path: str, fernet_key: str = "") -> Optional[AccountSession]:
     """Read a JSON descriptor containing session_string or dc_id + auth_key."""
     try:
         with open(file_path, "r", encoding="utf-8") as f:
@@ -222,10 +280,10 @@ def parse_json_descriptor(file_path: str) -> Optional[AccountSession]:
 
         label = str(data.get("phone") or os.path.splitext(os.path.basename(file_path))[0])
 
-        for key in ("session_string", "string_session", "session"):
+        for key in SESSION_FIELD_CANDIDATES:
             val = data.get(key)
             if isinstance(val, str):
-                parsed = parse_session_string(val, label=label)
+                parsed = parse_session_string(val, label=label, fernet_key=fernet_key)
                 if parsed:
                     return parsed
 
@@ -244,7 +302,7 @@ def parse_json_descriptor(file_path: str) -> Optional[AccountSession]:
     return None
 
 
-def load_zip_sessions(zip_path: str) -> List[AccountSession]:
+def load_zip_sessions(zip_path: str, fernet_key: str = "") -> List[AccountSession]:
     """Extract all valid .session and .json session files from a .zip archive."""
     found: List[AccountSession] = []
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -260,10 +318,69 @@ def load_zip_sessions(zip_path: str) -> List[AccountSession]:
                         found.append(acc)
                 elif low.endswith(".json"):
                     out = zf.extract(member, tmpdir)
-                    acc = parse_json_descriptor(out)
+                    acc = parse_json_descriptor(out, fernet_key=fernet_key)
                     if acc:
                         found.append(acc)
     return found
+
+
+def load_sessions_from_mongo(
+    mongo_uri: str,
+    db_name: str = "telegram_tagall_bot",
+    collection_name: str = "",
+    fernet_key: str = "",
+) -> Tuple[List[AccountSession], Optional[str]]:
+    """
+    Load sessions from MongoDB (e.g. telegram_tagall_bot).
+    If `collection_name` is blank, auto-scans all collections in `db_name` for session fields.
+    """
+    if not MongoClient:
+        return [], "Install `pymongo` to load sessions from MongoDB."
+    if not mongo_uri:
+        return [], "Set `MONGO_URI` in `.env` to use database loading."
+
+    client = None
+    try:
+        client = MongoClient(mongo_uri, serverSelectionTimeoutMS=8000)
+        db = client[db_name]
+        col_names = [collection_name] if collection_name else db.list_collection_names()
+
+        found: List[AccountSession] = []
+        seen_keys = set()
+
+        for cname in col_names:
+            for doc in db[cname].find({}):
+                if not isinstance(doc, dict):
+                    continue
+                label = str(
+                    doc.get("phone")
+                    or doc.get("username")
+                    or doc.get("name")
+                    or doc.get("user_id")
+                    or doc.get("_id")
+                )
+                # Check known session field names first, then any long string field
+                candidate_values = []
+                for k in SESSION_FIELD_CANDIDATES:
+                    if isinstance(doc.get(k), str):
+                        candidate_values.append(doc[k])
+                for k, v in doc.items():
+                    if k not in SESSION_FIELD_CANDIDATES and isinstance(v, str) and len(v) >= 340:
+                        candidate_values.append(v)
+
+                for raw_val in candidate_values:
+                    acc = parse_session_string(raw_val, label=label, fernet_key=fernet_key)
+                    if acc and acc.auth_key not in seen_keys:
+                        seen_keys.add(acc.auth_key)
+                        found.append(acc)
+                        break
+
+        return found, None
+    except Exception as e:
+        return [], f"MongoDB error: `{type(e).__name__}: {e}`"
+    finally:
+        if client:
+            client.close()
 
 
 def estimate_account_age(user_id: int) -> str:
